@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from jose import JWTError, jwt
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import shopify_client_credentials
 from .auth_routes import get_current_user
 from .db import get_session
 from .settings_store import (
@@ -105,25 +106,41 @@ def _env_store_labels() -> set[str]:
     return {label for label in labels if _STORE_LABEL_RE.match(label)}
 
 
-def _env_store_configured(store_key: str) -> bool:
+def _env_store_shop(store_key: str) -> Optional[str]:
     suffix = _store_env_suffix(store_key)
     domain = (os.environ.get(f"SHOPIFY_SHOP_DOMAIN_{suffix}") or "").strip()
     token = (os.environ.get(f"SHOPIFY_ACCESS_TOKEN_{suffix}") or "").strip()
     if store_key == "irrakids":
         domain = domain or (os.environ.get("IRRAKIDS_STORE_DOMAIN") or "").strip()
-        token = token or (os.environ.get("IRRAKIDS_SHOPIFY_PASSWORD") or os.environ.get("SHOPIFY_PASSWORD") or "").strip()
+        token = token or (os.environ.get("IRRAKIDS_SHOPIFY_PASSWORD") or "").strip() or (os.environ.get("SHOPIFY_PASSWORD") or "").strip()
     elif store_key == "irranova":
         domain = domain or (os.environ.get("IRRANOVA_STORE_DOMAIN") or "").strip()
         token = token or (os.environ.get("IRRANOVA_SHOPIFY_PASSWORD") or "").strip()
-    return bool(domain and token)
+    return domain if domain and token else None
 
 
-async def _require_oauth_enabled_store(store_label: str, db: AsyncSession) -> str:
-    s = normalize_store_label(store_label)
-    registered = set(await list_registered_shopify_store_labels(db))
-    if (not _oauth_all_stores_enabled()) and s not in _oauth_enabled_stores() and s not in registered:
-        raise HTTPException(status_code=400, detail="oauth not enabled for this store")
-    return s
+def _oauth_enabled(store_key: str, registered: set[str]) -> bool:
+    if shopify_client_credentials.enabled(store_key):
+        return False  # No browser install or callback for server-to-server grants.
+    return _oauth_all_stores_enabled() or store_key in _oauth_enabled_stores() or store_key in registered
+
+
+def _connection_status(store_key: str, rec: Optional[dict], registered: set[str]) -> dict:
+    if shopify_client_credentials.enabled(store_key):
+        return shopify_client_credentials.connection_status(store_key)
+    # Match resolve_store_settings_effective: a complete server configuration
+    # takes precedence over any saved OAuth installation for this key.
+    env_shop = _env_store_shop(store_key)
+    rec = rec or {}
+    oauth_shop = (rec.get("shop") or "").strip()
+    oauth_connected = bool(oauth_shop and (rec.get("access_token") or "").strip())
+    return {
+        "connected": bool(env_shop) or oauth_connected,
+        "shop": env_shop or oauth_shop or None,
+        "scopes": rec.get("scopes") if not env_shop and oauth_connected else None,
+        "source": "env" if env_shop else "oauth" if oauth_connected else None,
+        "oauth_enabled": _oauth_enabled(store_key, registered),
+    }
 
 
 _SHOP_RE = re.compile(r"([a-z0-9][a-z0-9-]*\.myshopify\.com)")
@@ -264,15 +281,11 @@ async def oauth_status(
     _user=Depends(get_current_user),
 ):
     s = normalize_store_label(store)
+    if shopify_client_credentials.enabled(s):
+        return await shopify_client_credentials.check_connection(s)
     rec = await get_shopify_oauth_record(db, s)
-    if not rec:
-        return {"connected": _env_store_configured(s), "shop": None, "scopes": None, "source": "env" if _env_store_configured(s) else None}
-    return {
-        "connected": _env_store_configured(s) or (bool((rec.get("access_token") or "").strip()) and bool((rec.get("shop") or "").strip())),
-        "shop": rec.get("shop"),
-        "scopes": rec.get("scopes"),
-        "source": "env" if _env_store_configured(s) else "oauth",
-    }
+    registered = set(await list_registered_shopify_store_labels(db))
+    return _connection_status(s, rec, registered)
 
 
 @router.get("/api/shopify/stores")
@@ -296,10 +309,7 @@ async def shopify_stores(db: AsyncSession = Depends(get_session), _user=Depends(
             {
                 "key": label,
                 "label": label,
-                "oauth_enabled": _oauth_all_stores_enabled() or label in enabled or label in registered,
-                "connected": _env_store_configured(label) or bool(isinstance(rec, dict) and (rec.get("shop") or "").strip() and (rec.get("access_token") or "").strip()),
-                "shop": (rec or {}).get("shop") if isinstance(rec, dict) else None,
-                "scopes": (rec or {}).get("scopes") if isinstance(rec, dict) else None,
+                **_connection_status(label, rec, registered),
             }
         )
     return {"stores": stores, "oauth_all_stores_enabled": _oauth_all_stores_enabled()}
@@ -307,6 +317,7 @@ async def shopify_stores(db: AsyncSession = Depends(get_session), _user=Depends(
 
 @router.get("/api/shopify/oauth/start")
 async def oauth_start(
+    request: Request,
     store: str = Query(..., description="Store label, e.g. irranova"),
     shop: Optional[str] = Query(
         default=None,
@@ -315,7 +326,14 @@ async def oauth_start(
     return_to: str = Query("/shopify-connect"),
     db: AsyncSession = Depends(get_session),
 ):
-    store_key = await _require_oauth_enabled_store(store, db)
+    store_key = normalize_store_label(store)
+    if shopify_client_credentials.enabled(store_key):
+        return RedirectResponse(url=f"/shopify-connect?store={store_key}", status_code=303)
+    if not _oauth_enabled(store_key, set(await list_registered_shopify_store_labels(db))):
+        # Stale tabs and direct reconnect links should land on the explanation.
+        if "text/html" in request.headers.get("accept", ""):
+            return RedirectResponse(url=f"/shopify-connect?store={store_key}", status_code=303)
+        raise HTTPException(status_code=400, detail="oauth not enabled for this store")
     shop_value = (shop or "").strip()
     if not shop_value:
         existing = await get_shopify_oauth_record(db, store_key)
@@ -364,10 +382,11 @@ async def oauth_callback(
     code: str = Query(...),
     db: AsyncSession = Depends(get_session),
 ):
-    store_key = None
     shop_norm = normalize_shop_domain(shop)
     st = verify_state(state)
-    store_key = await _require_oauth_enabled_store(str(st.get("store") or ""), db)
+    store_key = normalize_store_label(str(st.get("store") or ""))
+    if not _oauth_enabled(store_key, set(await list_registered_shopify_store_labels(db))):
+        raise HTTPException(status_code=400, detail="oauth not enabled for this store")
     shop_in_state = normalize_shop_domain(str(st.get("shop") or ""))
     if not hmac.compare_digest(shop_in_state, shop_norm):
         raise HTTPException(status_code=400, detail="state/shop mismatch")

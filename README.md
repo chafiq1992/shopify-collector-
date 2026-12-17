@@ -74,13 +74,28 @@ Leave these unset for OAuth-only stores. If per-store passwords are not set, the
 - `SHOPIFY_OAUTH_STORES` — optional backward-compatible alias for `SHOPIFY_STORE_KEYS`
 - Optional: `SHOPIFY_OAUTH_SKIP_HMAC=1` (emergency unblock only)
 
+### Shopify OAuth for a store in your own organization
+
+For a dedicated app created and installed in the same Shopify organization as the store,
+Collector supports the [OAuth client credentials grant](https://shopify.dev/docs/apps/build/authentication-authorization/client-credentials-grant).
+Set the required permissions on the app version in the Dev Dashboard and install it on the intended store.
+Keep the credentials in the server runtime environment only.
+
+- Set `SHOPIFY_CLIENT_ID_IRRAKIDS`, `SHOPIFY_CLIENT_SECRET_IRRAKIDS` and the exact `IRRAKIDS_STORE_DOMAIN` for Irrakids.
+  For any store, the general form uses uppercase suffixes and `SHOPIFY_SHOP_DOMAIN_<STORE>`.
+- Add the exact lowercase key to `SHOPIFY_CLIENT_CREDENTIALS_STORES` (comma separated). Only explicitly listed stores use this grant.
+  Collector requests a short-lived token from the configured shop, caches it in memory and renews it on demand before expiry.
+  A missing credential or failed grant never selects the shared client or another token.
+- Check the domain, OAuth status and granted permissions in Shopify Connect. There is no browser install step for this grant.
+  To roll back, remove the key from this list and restart with the previous credentials still configured.
+
 ### Credential resolver behavior
 
 When resolving Shopify credentials for a store:
 
-- Use the DB record stored by the OAuth install for OAuth stores.
-- OAuth app credentials resolve in this order: per-store `SHOPIFY_CLIENT_ID_<store key>` / `SHOPIFY_CLIENT_SECRET_<store key>`, then global `SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET`.
-- Legacy static-token env vars are still supported only as a fallback for older stores.
+- Stores in `SHOPIFY_CLIENT_CREDENTIALS_STORES` use their dedicated OAuth client even when a legacy token is configured.
+- Other stores use a complete static domain and token pair first, then the saved OAuth installation from the database.
+- Browser OAuth installations use the per-store `SHOPIFY_CLIENT_ID_<store key>` / `SHOPIFY_CLIENT_SECRET_<store key>` pair if present, then the global pair.
 - Store keys are lowercase slugs such as `irrakids`, `irranova`, or `newstore`. The same key is passed through order lookup, order browser, product orders, printing, fulfillment, and analytics.
 
 Reference: [Shopify OAuth getting started](https://shopify.dev/apps/auth/oauth/getting-started) and [Shopify API authentication (HMAC verification)](https://shopify.dev/docs/api/usage/authentication).

@@ -27,6 +27,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, case, or_
 from sqlalchemy.exc import IntegrityError
 
+from . import shopify_client_credentials
+
 # Local auth/db modules (optional)
 HAVE_AUTH_DB = True
 try:
@@ -203,16 +205,15 @@ async def known_store_labels() -> list[str]:
 
 
 async def resolve_store_settings_effective(store: Optional[str]) -> Tuple[str, str, str]:
-    """
-    Mixed-mode Shopify credential resolver:
-    - Prefer env for all stores (new vars first, then legacy)
-    - If store is OAuth-enabled and env is missing, fall back to DB shopify_oauth record
-    """
-    domain, token, api_key = resolve_store_settings(store)
+    """Explicit server OAuth first, otherwise static credentials then saved OAuth."""
+    key = normalize_store_label(store)
+    if shopify_client_credentials.enabled(key):
+        grant = await shopify_client_credentials.get_grant(key)
+        return grant.shop, grant.token, ""
+
+    domain, token, api_key = resolve_store_settings(key)
     if domain and token:
         return (domain, token, api_key)
-
-    key = normalize_store_label(store)
 
     if HAVE_AUTH_DB and SessionLocal is not None:
         try:
