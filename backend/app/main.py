@@ -21,6 +21,7 @@ from functools import lru_cache
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from io import BytesIO
+from pathlib import Path
 import qrcode
 from qrcode.constants import ERROR_CORRECT_M
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -6155,7 +6156,40 @@ async def get_print_data(
 
     return {"ok": True, "orders": out}
 
-# ---------- GCS credentials for the image proxy ----------
+# The sole mount shared with WhatsApp is its read-only order screenshot
+# directory. Resolve an opaque filename only, never a caller-supplied URL.
+_BOX_SHOT = re.compile(r"[a-f0-9]{32}\.png")
+_NOTE_SHOT = re.compile(r"note_[0-9]{8}_[0-9]{6}_[a-f0-9]{8}\.png")
+_SHOT_HEADERS = {
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+}
+
+
+@app.get("/api/order-screenshots/{name}")
+async def order_screenshot(name: str, legacy_bucket: bool = False, _user: User = Depends(get_current_user)):
+    """Same staff access as Order Lookup. No Google call for a local order."""
+    legacy = bool(_NOTE_SHOT.fullmatch(name))
+    if not (legacy or _BOX_SHOT.fullmatch(name)):
+        raise HTTPException(404, "Screenshot unavailable")
+    directory = Path(os.getenv("ORDER_SCREENSHOT_DIR", ""))
+    if directory.is_absolute():
+        path = directory / name
+        if directory.is_symlink() or path.is_symlink():
+            raise HTTPException(404, "Screenshot unavailable")
+        if path.is_file():
+            return FileResponse(path, media_type="image/png", headers=_SHOT_HEADERS)
+    if legacy and legacy_bucket:
+        # Only original Google links can use this fallback. New UUIDs never
+        # leave the box, even when a volume is missing during a restart.
+        result = await proxy_image(f"https://storage.googleapis.com/whatsappinbox/{name}")
+        if result.status_code == 200 and result.body.startswith(b"\x89PNG\r\n\x1a\n"):
+            return Response(result.body, media_type="image/png", headers=_SHOT_HEADERS)
+    raise HTTPException(404, "Screenshot unavailable")
+
+
+# ---------- Legacy GCS credentials for the image proxy ----------
 # The agent screenshots live in a PRIVATE bucket, so fetching one needs a
 # token. On Cloud Run that arrived free from the metadata server. Off it there
 # is no metadata server at all, every fetch goes out anonymous, and GCS answers

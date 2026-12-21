@@ -1,0 +1,19 @@
+# Add to COMPOSE_FILE after preparing the directory in the WhatsApp volume.
+# Do not mount all of whatsapp-state, even read-only.
+services:
+  web:
+    environment:
+      ORDER_SCREENSHOT_DIR: /run/order-screenshots
+    volumes:
+      - type: volume
+        source: order_screenshots
+        target: /run/order-screenshots
+        read_only: true
+        volume:
+          nocopy: true
+          subpath: inbox-files/order-screenshots
+
+volumes:
+  order_screenshots:
+    external: true
+    name: whatsapp_whatsapp-state

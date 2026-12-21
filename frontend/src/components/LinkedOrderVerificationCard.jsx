@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import VariantStockRow from "./VariantStockRow.jsx";
+import AgentScreenshot from "./AgentScreenshot.jsx";
 import { expandOrderUnits, isRemovedOrderVariant } from "../lib/orderUnits";
 import { formatSalesChannelLabel, parseCommentLines, parseScreenshotTimeline } from "../lib/orderNoteTimeline";
 import { normalizeOrderNum, summarizeOrderItemsDescription } from "../lib/crossStoreCombine";
@@ -535,14 +536,7 @@ export default function LinkedOrderVerificationCard({
                   {ss.agent ? <span className="font-semibold mr-2">{ss.agent}</span> : null}
                   {(() => { try { return new Date(ss.ts).toLocaleString(); } catch { return ss.ts || "—"; } })()}
                 </div>
-                <a href={ss.url} target="_blank" rel="noreferrer" className="block">
-                  <img
-                    src={ss.url}
-                    alt="Agent screenshot"
-                    className="w-full max-h-[70vh] object-contain rounded-xl border border-gray-200 bg-white"
-                    loading="lazy"
-                  />
-                </a>
+                <AgentScreenshot key={ss.url} url={ss.url} />
               </div>
             ))}
           </div>

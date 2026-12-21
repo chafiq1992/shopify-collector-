@@ -27,6 +27,7 @@ import {
   parseScreenshotTimeline,
 } from "../lib/orderNoteTimeline";
 import LinkedOrderVerificationCard from "../components/LinkedOrderVerificationCard.jsx";
+import AgentScreenshot from "../components/AgentScreenshot.jsx";
 
 const loadDeliveryLabelPopup = () => import("../components/DeliveryLabelPopup");
 const DeliveryLabelPopup = lazy(loadDeliveryLabelPopup);
@@ -2541,14 +2542,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                 try { return new Date(entry.ts).toLocaleString(); } catch { return entry.ts || "—"; }
               })()}
             </div>
-            <a href={entry.url} target="_blank" rel="noreferrer" className="block">
-              <img
-                src={entry.url}
-                alt="Agent screenshot"
-                className="w-full max-h-[60vh] object-contain rounded-[24px] border border-gray-200 bg-white"
-                loading="lazy"
-              />
-            </a>
+            <AgentScreenshot key={entry.url} url={entry.url} className="w-full max-h-[60vh] object-contain rounded-[24px] border border-gray-200 bg-white" />
           </div>
         ),
       });
@@ -3299,14 +3293,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                           </div>
                           {isScreenshotActive && <span className="text-blue-600 font-bold text-xs">Focused</span>}
                         </div>
-                        <a href={entry.url} target="_blank" rel="noreferrer" className="block relative">
-                          <img
-                            src={entry.url}
-                            alt="Agent screenshot"
-                            className="w-full max-h-[70vh] object-contain rounded-xl border border-gray-200 bg-white"
-                            loading="lazy"
-                          />
-                        </a>
+                        <AgentScreenshot key={entry.url} url={entry.url} />
                       </div>
                     );
                   })}
