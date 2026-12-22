@@ -28,6 +28,7 @@ export const BTN_TAP = "active:scale-[0.97] transition duration-150";
 export const BTN = {
   primary: "inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-sm font-semibold text-white shadow-sm shadow-indigo-600/20 hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.97] transition duration-150",
   secondary: "inline-flex items-center justify-center gap-1.5 rounded-xl bg-white px-3 text-sm font-medium text-slate-700 ring-1 ring-inset ring-slate-200 hover:bg-slate-50 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.97] transition duration-150",
+  danger: "inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 text-sm font-semibold text-white shadow-sm shadow-rose-600/20 hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.97] transition duration-150",
   ghost: "inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 disabled:opacity-50 active:scale-[0.97] transition duration-150",
 };
 
@@ -145,11 +146,16 @@ export function ViewSwitch({ value, onChange, chatBadge = 0, className = "" }) {
   );
 }
 
-const NO_SYNC = { count: 0, blockedCount: 0, lastError: null };
+const NO_SYNC = { count: 0, pendingCount: 0, blockedCount: 0, lastError: null };
 
 export function TopBar({ me, store, loading, lastLoadedAt, syncState = NO_SYNC, onRefresh, onInventory, view, onViewChange, chatBadge = 0 }) {
   const syncCount = syncState.count;
-  const blocked = syncState.blockedCount > 0;
+  const blockedCount = syncState.blockedCount || 0;
+  const pendingCount = syncState.pendingCount ?? Math.max(0, syncCount - blockedCount);
+  const blocked = blockedCount > 0;
+  const pillLabel = blocked
+    ? (pendingCount > 0 ? `Saving ${pendingCount} · ${blockedCount} not saved` : `${blockedCount} not saved · Retry`)
+    : `Saving ${pendingCount || syncCount}`;
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-md">
       <div className="mx-auto flex h-14 sm:h-16 max-w-[1600px] items-center gap-2 sm:gap-3 px-3 sm:px-5 lg:px-8">
@@ -174,14 +180,14 @@ export function TopBar({ me, store, loading, lastLoadedAt, syncState = NO_SYNC, 
           {syncCount > 0 && (
             <button
               type="button"
-              onClick={retrySyncQueueNow}
+              onClick={() => retrySyncQueueNow()}
               className={`cf-fade-in inline-flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold ring-1 ring-inset ${
                 blocked ? "bg-rose-50 text-rose-700 ring-rose-200" : "bg-amber-50 text-amber-800 ring-amber-200"
               }`}
               title={syncState.lastError || "Your clicks are being saved to Shopify"}
             >
-              {blocked ? <CircleAlert className="h-3.5 w-3.5" aria-hidden /> : <Spinner className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">{blocked ? `${syncCount} not saved · Retry` : `Saving ${syncCount}`}</span>
+              {pendingCount > 0 ? <Spinner className="h-3.5 w-3.5" /> : <CircleAlert className="h-3.5 w-3.5" aria-hidden />}
+              <span className="hidden sm:inline">{pillLabel}</span>
               <span className="sm:hidden">{syncCount}</span>
             </button>
           )}

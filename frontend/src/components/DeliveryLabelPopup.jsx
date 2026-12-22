@@ -2050,19 +2050,19 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
               <div className="ml-8 mt-2 space-y-2">
                 <div className="rounded-xl border border-indigo-200 bg-white px-3 py-2.5">
                   <div className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">Envoy company</div>
-                  <div className="mt-1 text-sm font-bold text-gray-900">
+                  <div translate="no" className="notranslate mt-1 text-sm font-bold text-gray-900">
                     {selectedCompany
                       ? `${selectedCompany.name}${selectedCompany.short ? ` (${selectedCompany.short})` : ""}`
                       : "Waiting for envoy company assignment"}
                   </div>
                   <div className="mt-1 text-[11px] text-gray-600">
-                    Delivery tag: <span className="font-semibold text-gray-800">{selectedCompanyOrderTag || "—"}</span>
+                    Delivery tag: <span translate="no" className="notranslate font-semibold text-gray-800">{selectedCompanyOrderTag || "—"}</span>
                   </div>
                 </div>
-                <select value={companyId} onChange={e => setCompanyId(e.target.value)} className="w-full text-sm border border-gray-300 rounded-lg px-2 py-1.5">
+                <select value={companyId} onChange={e => setCompanyId(e.target.value)} translate="no" className="notranslate w-full text-sm border border-gray-300 rounded-lg px-2 py-1.5">
                   <option value="">Select company...</option>
                   <option value="unassigned">Unassigned</option>
-                  {companies.map(c => <option key={c.id} value={c.id}>{c.name} ({c.short})</option>)}
+                  {companies.map(c => <option key={c.id} value={c.id} translate="no" className="notranslate">{c.name} ({c.short})</option>)}
                 </select>
                 {selectedCompany && (
                   <div className="text-[11px] text-gray-600">

@@ -3836,7 +3836,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] text-gray-500 truncate">
+                      <div translate="no" className="notranslate text-[11px] text-gray-500 truncate">
                         {item.companyName || item.order?.customer || "Preparing…"}
                       </div>
                     </div>
@@ -3908,7 +3908,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                       <div className="flex items-center justify-between">
                         <div className="text-[10px] font-semibold text-red-700 uppercase tracking-wide">Fix City</div>
                         {(item.deliveryTag || item.companyName) && (
-                          <div className="text-[9px] font-medium text-red-600 bg-red-100 px-1.5 rounded border border-red-200">
+                          <div translate="no" className="notranslate text-[9px] font-medium text-red-600 bg-red-100 px-1.5 rounded border border-red-200">
                             Tag: {item.deliveryTag || item.companyName}
                           </div>
                         )}
@@ -3938,12 +3938,13 @@ export default function OrderLookup({ showPages = false, active = true }){
                       <select
                         value={item.companyId || ""}
                         onChange={e => item.actions.setCompanyId(e.target.value)}
-                        className="w-full text-xs border border-gray-300 rounded-lg px-2 py-1.5 bg-white"
+                        translate="no"
+                        className="notranslate w-full text-xs border border-gray-300 rounded-lg px-2 py-1.5 bg-white"
                       >
                         <option value="">Select company…</option>
                         <option value="unassigned">Unassigned</option>
                         {(item.companies || []).map(c => (
-                          <option key={c.id} value={c.id}>{c.name} ({c.short})</option>
+                          <option key={c.id} value={c.id} translate="no" className="notranslate">{c.name} ({c.short})</option>
                         ))}
                       </select>
 
@@ -3952,7 +3953,7 @@ export default function OrderLookup({ showPages = false, active = true }){
                         <div className="flex items-center justify-between">
                           <div className="text-[10px] font-semibold text-indigo-700 uppercase tracking-wide">Destination City</div>
                           {(item.companyName || item.deliveryTag) && (
-                            <div className="text-[9px] font-medium text-indigo-700 bg-indigo-100 px-1.5 rounded border border-indigo-200">
+                            <div translate="no" className="notranslate text-[9px] font-medium text-indigo-700 bg-indigo-100 px-1.5 rounded border border-indigo-200">
                               For: {item.companyName || item.deliveryTag}
                             </div>
                           )}

@@ -1,6 +1,7 @@
-// Durable, cross-tab FIFO queue for Confirmation actions.
-// A click is persisted before the UI changes. The worker retries until the
-// server confirms both the Shopify mutation and its analytics audit row.
+// Durable, cross-tab per-order FIFO queue for Confirmation actions.
+// A click is persisted before the UI changes. The worker retries transient
+// failures until the server confirms both Shopify and the analytics audit row,
+// while permanent per-order failures never block other orders from draining.
 
 import { useEffect, useState } from "react";
 import { authFetch, authHeaders, loadAuth } from "./auth";
@@ -8,12 +9,17 @@ import {
   confirmationRetryDelay,
   firstReadyQueueIndex,
   isBlockingConfirmationStatus,
+  isQueueItemBlocked,
   queueItemBelongsToActor,
+  queueOrderKey,
   shouldRekeyConfirmationAction,
+  summarizeSyncQueue,
 } from "./confirmationSyncPolicy";
 
 const STORAGE_KEY = "orderCollectorConfirmSyncQueue";
 const TICK_MS = 1000;
+const FAST_DRAIN_MS = 25;
+const REQUEST_TIMEOUT_MS = 25_000;
 const LOCK_NAME = "order-collector-confirmation-sync";
 
 let workerStarted = false;
@@ -65,15 +71,7 @@ function visibleQueue() {
 }
 
 function queueState(items = visibleQueue()) {
-  const blocked = items.filter((item) => item.blocked || isBlockingConfirmationStatus(item.lastStatus));
-  const latestError = [...items].reverse().find((item) => item.lastError);
-  return {
-    count: items.length,
-    blockedCount: blocked.length,
-    items,
-    lastError: latestError?.lastError || null,
-    lastStatus: latestError?.lastStatus || null,
-  };
+  return summarizeSyncQueue(items);
 }
 
 function notify() {
@@ -150,18 +148,31 @@ async function attemptItem(item) {
   if (!belongsToCurrentActor(item)) {
     return { ok: false, blocked: true, status: "wrong-agent", detail: "Queued action belongs to another user" };
   }
-  const res = await authFetch("/api/agent/tag-action", {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      order_id: item.orderId,
-      tag: item.tag,
-      op: item.action,
-      store: item.store || "",
-      client_action_id: item.id,
-      actor_id: item.actorId || currentActorId() || null,
-    }),
-  });
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, REQUEST_TIMEOUT_MS) : null;
+  let res;
+  try {
+    res = await authFetch("/api/agent/tag-action", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      signal: controller?.signal,
+      body: JSON.stringify({
+        order_id: item.orderId,
+        tag: item.tag,
+        op: item.action,
+        store: item.store || "",
+        client_action_id: item.id,
+        actor_id: item.actorId || currentActorId() || null,
+      }),
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      return { ok: false, blocked: false, status: "timeout", detail: "Request timed out; retrying automatically" };
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const payload = await res.json().catch(() => ({}));
   if (res.ok && payload?.ok !== false && payload?.audited !== false) {
     return { ok: true, payload };
@@ -170,9 +181,9 @@ async function attemptItem(item) {
   const rekey = shouldRekeyConfirmationAction(res.status, detail);
   return {
     ok: false,
-    blocked: isBlockingConfirmationStatus(res.status),
+    blocked: rekey ? false : isBlockingConfirmationStatus(res.status),
     rekey,
-    status: res.status || "network",
+    status: rekey ? "rekeyed" : (res.status || "network"),
     detail,
   };
 }
@@ -187,12 +198,12 @@ function emitSynced(item, payload) {
 
 async function tickOne() {
   let items = read();
-  if (items.length === 0) return;
+  if (items.length === 0) return false;
 
-  // Strict FIFO per actor: never let an "add N2" jump ahead of a failed
-  // "remove N1" from the same click sequence.
+  // Per-order FIFO per actor: never let an "add N2" jump ahead of a failed
+  // "remove N1" for the same order, while letting other orders proceed.
   const idx = firstReadyQueueIndex(items, currentActorId(), Date.now());
-  if (idx < 0) return;
+  if (idx < 0) return false;
   const item = items[idx];
 
   let result;
@@ -204,12 +215,12 @@ async function tickOne() {
 
   items = read();
   const currentIdx = items.findIndex((queued) => queued.id === item.id);
-  if (currentIdx < 0) return;
+  if (currentIdx < 0) return firstReadyQueueIndex(items, currentActorId(), Date.now()) >= 0;
   if (result.ok) {
     items.splice(currentIdx, 1);
     write(items);
     emitSynced(item, result.payload);
-    return;
+    return firstReadyQueueIndex(items, currentActorId(), Date.now()) >= 0;
   }
 
   const attempts = (items[currentIdx].attempts || 0) + 1;
@@ -225,32 +236,75 @@ async function tickOne() {
     lastError: result.detail || "Action has not synced yet",
   };
   write(items);
+  return firstReadyQueueIndex(items, currentActorId(), Date.now()) >= 0;
 }
 
 async function tick() {
   if (tickRunning) return;
   tickRunning = true;
+  let hasMoreReady = false;
   try {
     if (globalThis.navigator?.locks?.request) {
       await navigator.locks.request(LOCK_NAME, { ifAvailable: true }, async (lock) => {
-        if (lock) await tickOne();
+        if (lock) hasMoreReady = await tickOne();
       });
     } else {
-      await tickOne();
+      hasMoreReady = await tickOne();
     }
   } finally {
     tickRunning = false;
+    if (hasMoreReady) {
+      setTimeout(() => { tick(); }, FAST_DRAIN_MS);
+    }
   }
 }
 
-export function retrySyncQueueNow() {
-  const items = read().map((item) => (
-    belongsToCurrentActor(item)
-      ? { ...item, nextAttemptAt: Date.now(), blocked: false }
-      : item
-  ));
+function wakeSyncQueue() {
+  const items = read();
+  let changed = false;
+  const now = Date.now();
+  const next = items.map((item) => {
+    if (!belongsToCurrentActor(item) || isQueueItemBlocked(item)) return item;
+    if (Number(item?.nextAttemptAt || 0) <= now) return item;
+    changed = true;
+    return { ...item, nextAttemptAt: now };
+  });
+  if (changed) write(next);
+  setTimeout(() => { tick(); }, 0);
+}
+
+export function retrySyncQueueNow(orderKey = null) {
+  const targetKey = typeof orderKey === "string" && orderKey.trim() ? orderKey.trim() : null;
+  const now = Date.now();
+  const items = read().map((item) => {
+    if (!belongsToCurrentActor(item)) return item;
+    if (targetKey && queueOrderKey(item) !== targetKey) return item;
+    return { ...item, nextAttemptAt: now, blocked: false, lastStatus: null };
+  });
   write(items);
   setTimeout(() => { tick(); }, 0);
+}
+
+export function dismissBlockedSyncItems(orderKey = null) {
+  const targetKey = typeof orderKey === "string" && orderKey.trim() ? orderKey.trim() : null;
+  const items = read();
+  const blockedOrderKeys = new Set();
+  for (const item of items) {
+    if (!belongsToCurrentActor(item)) continue;
+    if (isQueueItemBlocked(item)) blockedOrderKeys.add(queueOrderKey(item));
+  }
+  const kept = items.filter((item) => {
+    if (!belongsToCurrentActor(item)) return true;
+    const key = queueOrderKey(item);
+    if (!blockedOrderKeys.has(key)) return true;
+    if (targetKey && key !== targetKey) return true;
+    return false;
+  });
+  if (kept.length !== items.length) {
+    write(kept);
+    setTimeout(() => { tick(); }, 0);
+  }
+  return items.length - kept.length;
 }
 
 export function startWorker() {
@@ -259,8 +313,8 @@ export function startWorker() {
   setInterval(() => { tick(); }, TICK_MS);
   setTimeout(() => { tick(); }, 0);
   try {
-    window.addEventListener("online", retrySyncQueueNow);
-    window.addEventListener("focus", retrySyncQueueNow);
+    window.addEventListener("online", wakeSyncQueue);
+    window.addEventListener("focus", wakeSyncQueue);
   } catch {}
 }
 

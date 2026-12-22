@@ -50,6 +50,7 @@ import { persistStoreSelection, readCurrentStore } from "../lib/stores";
 import { groupConfirmationOrders, orderPhone } from "../lib/confirmationOrderGroups";
 import { confirmationInboxUrl } from "../lib/confirmationInbox";
 import {
+  dismissBlockedSyncItems,
   enqueueTagWrite,
   enqueueTagWrites,
   retrySyncQueueNow,
@@ -527,27 +528,35 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
   const [expandedCustomerId, setExpandedCustomerId] = useState(null);
   const [customerOrdersById, setCustomerOrdersById] = useState({});
 
+  function stampStoreOrders(orders, targetStore) {
+    return (orders || []).map((order) => (order ? { ...order, _store: targetStore } : order));
+  }
+
   const runSearch = useCallback(async (queryValue) => {
     const q = (queryValue || "").trim();
     if (q.length < 2) return;
     const reqId = ++searchReqIdRef.current;
+    const targetStore = store;
     setSearchLoading(true);
     setSearchError(null);
     try {
-      const js = await API.search(store, q);
+      const js = await API.search(targetStore, q);
       if (reqId !== searchReqIdRef.current) return;
-      if (/^gid:\/\/shopify\/Order\/\d+$/.test(q) && (js.orders || []).some((order) => order.id === q)) {
+      const stampedOrders = stampStoreOrders(js.orders, targetStore);
+      if (/^gid:\/\/shopify\/Order\/\d+$/.test(q) && stampedOrders.some((order) => order.id === q)) {
         setExpanded((prev) => new Set([...prev, q]));
       }
       const created = createdOrderRef.current;
-      const matchesCreated = created && [created.name, String(created.number || "")].includes(q);
-      setSearchResults(matchesCreated && !(js.orders || []).some((order) => order.id === created.id)
-        ? { ...js, orders: [created, ...(js.orders || [])] }
-        : js);
+      const matchesCreated = created && (!created._store || created._store === targetStore)
+        && [created.name, String(created.number || "")].includes(q);
+      const nextOrders = matchesCreated && !stampedOrders.some((order) => order.id === created.id)
+        ? [{ ...created, _store: targetStore }, ...stampedOrders]
+        : stampedOrders;
+      setSearchResults({ ...js, orders: nextOrders });
       const primed = {};
       for (const customer of (js.customers || [])) {
         if (customer?.id && Array.isArray(customer.orders)) {
-          primed[customer.id] = { orders: customer.orders, loading: false };
+          primed[customer.id] = { orders: stampStoreOrders(customer.orders, targetStore), loading: false };
         }
       }
       setCustomerOrdersById(primed);
@@ -588,7 +597,7 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
       return;
     }
     if (!initialOrder?.order || initialOrder.store !== store) return;
-    const order = initialOrder.order;
+    const order = { ...initialOrder.order, _store: store };
     createdOrderRef.current = order;
     searchReqIdRef.current += 1;
     setSearchQuery(order.name || String(order.number || ""));
@@ -616,8 +625,17 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
   function changeStore(nextStore) {
     if (!nextStore || nextStore === store) return;
     searchReqIdRef.current += 1;
+    requestIdRef.current += 1;
     setStore(nextStore);
     createdOrderRef.current = null;
+    setPages([]);
+    setPageIndex(0);
+    setSelected(new Set());
+    setExpanded(new Set());
+    setDatePickerFor(null);
+    setActionsDropdownFor(null);
+    setCancelModalFor(null);
+    setPhoneOrdersByKey({});
     setSearchResults(null);
     setSearchError(null);
     setExpandedCustomerId(null);
@@ -633,11 +651,18 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
     setExpandedCustomerId(customerId);
     // Use cached data if already fetched.
     if (customerOrdersById[customerId]?.orders) return;
+    const reqId = searchReqIdRef.current;
+    const targetStore = store;
     setCustomerOrdersById((prev) => ({ ...prev, [customerId]: { orders: [], loading: true } }));
     try {
-      const js = await API.customerOrders(store, customerId);
-      setCustomerOrdersById((prev) => ({ ...prev, [customerId]: { orders: js.orders || [], loading: false } }));
+      const js = await API.customerOrders(targetStore, customerId);
+      if (reqId !== searchReqIdRef.current) return;
+      setCustomerOrdersById((prev) => ({
+        ...prev,
+        [customerId]: { orders: stampStoreOrders(js.orders, targetStore), loading: false },
+      }));
     } catch (e) {
+      if (reqId !== searchReqIdRef.current) return;
       setCustomerOrdersById((prev) => ({ ...prev, [customerId]: { orders: [], loading: false, error: e?.message || "Failed to load" } }));
     }
   }
@@ -693,11 +718,12 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
   // 15-second polling tick, and whenever the filter or store changes.
   const loadFirst = useCallback(async () => {
     const reqId = ++requestIdRef.current;
+    const targetStore = store;
     setLoading(true); setError(null);
     try {
-      const js = await API.getQueue(store, { limit: PER_PAGE, level: filterLevel || null });
+      const js = await API.getQueue(targetStore, { limit: PER_PAGE, level: filterLevel || null });
       if (reqId !== requestIdRef.current) return;
-      const orders = dedupeAndFilter(js.orders);
+      const orders = stampStoreOrders(dedupeAndFilter(js.orders), targetStore);
       setPages([{ orders, nextCursor: js.nextCursor || null, startCursor: null }]);
       setPageIndex(0);
       setMeta({
@@ -727,10 +753,13 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
     const prev = pages[pages.length - 1];
     const cursor = prev?.nextCursor;
     if (!cursor) return; // no further pages
+    const reqId = requestIdRef.current;
+    const targetStore = store;
     setPageBusy(true); setError(null);
     try {
-      const js = await API.getQueue(store, { limit: PER_PAGE, cursor, level: filterLevel || null });
-      const orders = dedupeAndFilter(js.orders);
+      const js = await API.getQueue(targetStore, { limit: PER_PAGE, cursor, level: filterLevel || null });
+      if (reqId !== requestIdRef.current) return;
+      const orders = stampStoreOrders(dedupeAndFilter(js.orders), targetStore);
       setPages((p) => [...p, { orders, nextCursor: js.nextCursor || null, startCursor: cursor }]);
       setPageIndex(targetIdx);
       setMeta((m) => ({
@@ -741,9 +770,10 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
         level_counts: js.level_counts || m.level_counts,
       }));
     } catch (e) {
+      if (reqId !== requestIdRef.current) return;
       setError(e?.message || "Failed to load page");
     } finally {
-      setPageBusy(false);
+      if (reqId === requestIdRef.current) setPageBusy(false);
     }
   }, [pages, store, filterLevel]);
 
@@ -774,18 +804,17 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
     };
   }, [loadFirst, loadTeam, pageIndex]);
 
-  // When the sync queue empties — meaning every tag write the agent just clicked has
-  // landed in Shopify — refetch the queue + team stats. The backend's breakdown cache
-  // was already invalidated by the tag mutation, so this returns fresh N1..N4/Nowtp/
-  // Enatt/New counts and prevents the "pill says N1=1 but filtered view is empty" drift.
-  const prevSyncCountRef = useRef(0);
+  // When all active (non-blocked) sync writes finish — meaning every tag write
+  // the agent just clicked has landed in Shopify — refetch the queue + team stats.
+  const pendingSyncCount = syncState.pendingCount ?? Math.max(0, syncCount - (syncState.blockedCount || 0));
+  const prevPendingSyncRef = useRef(0);
   useEffect(() => {
-    if (prevSyncCountRef.current > 0 && syncCount === 0) {
+    if (prevPendingSyncRef.current > 0 && pendingSyncCount === 0) {
       if (pageIndex === 0) loadFirst();
       loadTeam();
     }
-    prevSyncCountRef.current = syncCount;
-  }, [syncCount, loadFirst, loadTeam, pageIndex]);
+    prevPendingSyncRef.current = pendingSyncCount;
+  }, [pendingSyncCount, loadFirst, loadTeam, pageIndex]);
 
   // Success is announced only after the backend confirms that Shopify changed
   // and the analytics event committed. The earlier UI used to say "success"
@@ -821,13 +850,21 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [currentOrders, store, syncState]
   );
+  const blockedOrderIds = useMemo(
+    () => new Set(
+      (syncState.blockedGroups || [])
+        .filter((group) => !group.store || group.store === store)
+        .map((group) => group.orderId)
+    ),
+    [syncState.blockedGroups, store]
+  );
   const pendingOrderIds = useMemo(
     () => new Set(
       (syncState.items || [])
-        .filter((item) => !item.store || item.store === store)
+        .filter((item) => (!item.store || item.store === store) && !blockedOrderIds.has(item.orderId))
         .map((item) => item.orderId)
     ),
-    [syncState.items, store]
+    [syncState.items, blockedOrderIds, store]
   );
 
   // ---------- Optimistic local mutations ----------
@@ -877,13 +914,14 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
   }
 
   function cyclePhone(order, cycle) {
+    const orderStore = order?._store || store;
     const next = nextInCycle(order.tags || [], cycle);
     const cycleSet = new Set(cycle.map((t) => t.toLowerCase()));
     const present = (order.tags || []).filter((t) => cycleSet.has(String(t || "").toLowerCase()));
     const writes = present
       .filter((old) => String(old).toLowerCase() !== next.toLowerCase())
-      .map((old) => ({ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "remove", tag: old, store }));
-    writes.push({ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "add", tag: next, store });
+      .map((old) => ({ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "remove", tag: old, store: orderStore }));
+    writes.push({ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "add", tag: next, store: orderStore });
     if (!queueActions(writes)) return null;
     updateLocalOrderTags(order.id, (tags) => {
       const filtered = tags.filter((t) => !cycleSet.has(String(t || "").toLowerCase()));
@@ -934,10 +972,11 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
   }
 
   function submitConfirm(order) {
+    const orderStore = order?._store || store;
     const dd = isoToDDMMYY(chosenDate);
     if (!dd) return;
     const tag = `cod ${dd}`;
-    if (!queueActions([{ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "add", tag, store }])) return;
+    if (!queueActions([{ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "add", tag, store: orderStore }])) return;
     // Add the cod tag everywhere (queue, search results, expanded customer)…
     updateLocalOrderTags(order.id, (tags) => dedupTags([...tags, tag]));
     // …then drop the row from the agent's queue (matches backend filter).
@@ -947,7 +986,8 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
   }
 
   function removeTagOptimistic(order, tag) {
-    if (!enqueueTagWrite({ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "remove", tag, store })) {
+    const orderStore = order?._store || store;
+    if (!enqueueTagWrite({ orderId: order.id, orderLabel: order.name || `#${order.number}`, action: "remove", tag, store: orderStore })) {
       pushToast("Tag removal was not saved. Please try again.", "error", 6000);
       return;
     }
@@ -1013,7 +1053,7 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
           orderLabel: order?.name || (order?.number ? `#${order.number}` : ""),
           action: "add",
           tag,
-          store,
+          store: order?._store || store,
           silentSuccess: true,
         };
       });
@@ -1309,18 +1349,20 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
   // search results, and the expanded customer's order list. Closes over every action
   // handler and piece of state so callers don't need to pass anything beyond the order.
   async function loadRelatedOrders(o, more = false, force = false) {
-    const phone = orderPhone(o), key = `${store}:${phone}`;
+    const targetStore = o?._store || store;
+    const phone = orderPhone(o), key = `${targetStore}:${phone}`;
     if (!phone || relatedBusy.current.has(key)) return;
     const previous = phoneOrdersByKey[key];
     if (!more && previous?.loaded && !force) return;
     relatedBusy.current.add(key);
     setPhoneOrdersByKey(prev => ({ ...prev, [key]: { ...prev[key], loading: true, error: null } }));
     try {
-      const js = await API.phoneOrders(store, phone, more ? previous?.page_info?.end_cursor : null);
+      const js = await API.phoneOrders(targetStore, phone, more ? previous?.page_info?.end_cursor : null);
+      const stamped = stampStoreOrders(js.orders, targetStore);
       setPhoneOrdersByKey(prev => {
         const existing = more ? prev[key]?.orders || [] : [];
         const seen = new Set(existing.map(order => order.id));
-        return { ...prev, [key]: { ...js, loaded: true, loading: false, orders: [...existing, ...(js.orders || []).filter(order => !seen.has(order.id))] } };
+        return { ...prev, [key]: { ...js, loaded: true, loading: false, orders: [...existing, ...stamped.filter(order => !seen.has(order.id))] } };
       });
     } catch (error) {
       setPhoneOrdersByKey(prev => ({ ...prev, [key]: { ...prev[key], loading: false, error: error.message } }));
@@ -1375,7 +1417,9 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
     const isOpen = expanded.has(o.id);
     const pickerOpen = datePickerFor === o.id;
     const isSelected = selected.has(o.id);
+    const isBlocked = blockedOrderIds.has(o.id);
     const isSyncing = pendingOrderIds.has(o.id);
+    const lockActions = isSyncing || isBlocked;
     const url = shopifyOrderUrl(o, meta.shop_domain);
     const label = o.name || `#${o.number}`;
     const statusTheme = PRODUCT_STATUS_THEMES[orderProductStatus(o).kind];
@@ -1421,7 +1465,11 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
               {[o.shipping_address1, o.shipping_city].filter(Boolean).join(", ") || "No address"}
             </div>
           </div>
-          {isSyncing && (
+          {isBlocked ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-inset ring-rose-200">
+              <CircleAlert className="h-3 w-3" aria-hidden /> Not saved
+            </span>
+          ) : isSyncing && (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700 ring-1 ring-inset ring-amber-200">
               <Spinner className="h-3 w-3" /> Saving
             </span>
@@ -1429,17 +1477,17 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
         </div>
 
         <div className="mt-2">{renderPhone(o, { big: true })}</div>
-        {(o.tags || []).length > 0 && <div className="mt-2">{renderTags(o, isSyncing)}</div>}
+        {(o.tags || []).length > 0 && <div className="mt-2">{renderTags(o, lockActions)}</div>}
 
-        <div className="mt-3">{renderActions(o, isSyncing, { stretch: true })}</div>
+        <div className="mt-3">{renderActions(o, lockActions, { stretch: true })}</div>
 
-        {pickerOpen && <div className="mt-2.5">{renderConfirmPicker(o, isSyncing)}</div>}
+        {pickerOpen && <div className="mt-2.5">{renderConfirmPicker(o, lockActions)}</div>}
 
         {isOpen && (
           <div className="cf-collapse-in mt-3" onClick={(ev) => ev.stopPropagation()}>
             <OrderExpanded
               order={o}
-              store={store}
+              store={o._store || store}
               shopDomain={meta.shop_domain}
               onToast={pushToast}
               onDuplicate={(sourceOrder) => { setCreateOrderSourceId(sourceOrder.id); setCreateOrderOpen(true); }}
@@ -1456,7 +1504,9 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
     const isOpen = expanded.has(o.id);
     const pickerOpen = datePickerFor === o.id;
     const isSelected = selected.has(o.id);
+    const isBlocked = blockedOrderIds.has(o.id);
     const isSyncing = pendingOrderIds.has(o.id);
+    const lockActions = isSyncing || isBlocked;
     const url = shopifyOrderUrl(o, meta.shop_domain);
     const label = o.name || `#${o.number}`;
     const statusTheme = PRODUCT_STATUS_THEMES[orderProductStatus(o).kind];
@@ -1503,18 +1553,20 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
           </td>
           <td className="px-3 py-3">
             <div className="flex items-center gap-2 max-w-[260px]">
-              {renderTags(o, isSyncing, { size: "xs" })}
-              {isSyncing && <Spinner className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+              {renderTags(o, lockActions, { size: "xs" })}
+              {isBlocked
+                ? <CircleAlert className="h-3.5 w-3.5 shrink-0 text-rose-500" title="Action failed to save" aria-hidden />
+                : isSyncing && <Spinner className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
             </div>
           </td>
           {/* The open "more" menu overflows into the next rows, so its sticky cell must stack above theirs. */}
           <td className={`sticky right-0 px-3 py-3 ${actionsDropdownFor === o.id ? "z-20" : "z-[1]"} ${rowBg} shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.18)]`}>
-            <div className="flex justify-end">{renderActions(o, isSyncing)}</div>
+            <div className="flex justify-end">{renderActions(o, lockActions)}</div>
           </td>
         </tr>
         {pickerOpen && !leaving && (
           <tr className="bg-indigo-50/40">
-            <td colSpan={7} className="px-4 py-2.5">{renderConfirmPicker(o, isSyncing)}</td>
+            <td colSpan={7} className="px-4 py-2.5">{renderConfirmPicker(o, lockActions)}</td>
           </tr>
         )}
         {isOpen && !leaving && (
@@ -1523,7 +1575,7 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
               <div className="cf-collapse-in">
                 <OrderExpanded
                   order={o}
-                  store={store}
+                  store={o._store || store}
                   shopDomain={meta.shop_domain}
                   onToast={pushToast}
                   onDuplicate={(sourceOrder) => { setCreateOrderSourceId(sourceOrder.id); setCreateOrderOpen(true); }}
@@ -1642,13 +1694,87 @@ function AgentView({ me, store, setStore, view, onViewChange, chatBadge, initial
           </div>
         )}
         {syncState.blockedCount > 0 && (
-          <div className="cf-fade-in flex flex-wrap items-center gap-2 rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-900 ring-1 ring-inset ring-rose-200" role="status" aria-live="polite">
-            <CircleAlert className="h-4 w-4 shrink-0 text-rose-600" aria-hidden />
-            <span className="font-semibold">{syncCount} action{syncCount === 1 ? "" : "s"} not saved yet</span>
-            <span className="text-xs opacity-80">
-              {syncState.lastError || "Keep this page open; every action is queued safely and will be counted after confirmation."}
+          <div className="cf-fade-in space-y-2 rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-900 ring-1 ring-inset ring-rose-200" role="status" aria-live="polite">
+            <div className="flex flex-wrap items-center gap-2">
+              <CircleAlert className="h-4 w-4 shrink-0 text-rose-600" aria-hidden />
+              <span className="font-semibold">
+                {syncState.blockedCount} action{syncState.blockedCount === 1 ? "" : "s"} could not be saved
+              </span>
+              <span className="text-xs opacity-80">
+                Other orders continue saving normally. Retry or dismiss failed orders below.
+              </span>
+              <div className="ml-auto flex items-center gap-2">
+                <button type="button" onClick={() => retrySyncQueueNow()} className={`${BTN.secondary} h-8 text-xs`}>
+                  Retry all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const removed = dismissBlockedSyncItems();
+                    if (removed > 0) {
+                      pushToast(`Dismissed ${removed} failed action${removed === 1 ? "" : "s"}`, "info", 2600);
+                      if (pageIndex === 0) loadFirst();
+                    }
+                  }}
+                  className={`${BTN.danger} h-8 text-xs`}
+                >
+                  Dismiss failed
+                </button>
+              </div>
+            </div>
+            {(syncState.blockedGroups || []).length > 0 && (
+              <div className="space-y-1.5 border-t border-rose-200/70 pt-2">
+                {syncState.blockedGroups.map((group) => {
+                  const opsSummary = group.items
+                    .map((it) => `${it.action === "remove" ? "-" : "+"}${String(it.tag || "")}`)
+                    .join(", ");
+                  return (
+                    <div key={group.orderKey} className="flex flex-wrap items-center gap-2 rounded-xl bg-white/75 px-3 py-1.5 text-xs ring-1 ring-inset ring-rose-200/70">
+                      <span className="font-semibold text-rose-950">{group.orderLabel}</span>
+                      {group.store && (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-rose-800">{group.store}</span>
+                      )}
+                      {opsSummary && <span className="font-mono text-[11px] text-slate-700">{opsSummary}</span>}
+                      <span className="min-w-0 flex-1 truncate text-rose-800" title={group.error || ""}>
+                        {group.error || "Failed to save to Shopify"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => retrySyncQueueNow(group.orderKey)}
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const removed = dismissBlockedSyncItems(group.orderKey);
+                          if (removed > 0) {
+                            pushToast(`Dismissed failed action for ${group.orderLabel}`, "info", 2400);
+                            if (pageIndex === 0) loadFirst();
+                          }
+                        }}
+                        className="rounded-lg border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+        {syncState.blockedCount === 0 && syncState.retryingErrorCount > 0 && (
+          <div className="cf-fade-in flex flex-wrap items-center gap-2 rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-inset ring-amber-200" role="status" aria-live="polite">
+            <Spinner className="h-4 w-4 shrink-0 text-amber-600" />
+            <span className="font-semibold">
+              Retrying {syncState.pendingCount} action{syncState.pendingCount === 1 ? "" : "s"}…
             </span>
-            <button type="button" onClick={retrySyncQueueNow} className={`${BTN.secondary} ml-auto h-8 text-xs`}>Retry now</button>
+            <span className="text-xs opacity-80">
+              {syncState.lastError || "Temporary connection issue; retrying automatically."}
+            </span>
+            <button type="button" onClick={() => retrySyncQueueNow()} className={`${BTN.secondary} ml-auto h-8 text-xs`}>Retry now</button>
           </div>
         )}
 
