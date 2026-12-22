@@ -3,6 +3,7 @@ import { authFetch, authHeaders, clearAuth, loadAuth } from "../lib/auth";
 import StorePicker from "../components/StorePicker";
 import { AgentPagesLink } from "../components/AgentPagePicker";
 import { persistStoreSelection, readCurrentStore, titleStore } from "../lib/stores";
+import { isCompanyTag, isRetiredCompanyTag } from "../lib/deliveryCompanies";
 import { applyFulfillmentQuantities, expandOrderUnits, isRemovedOrderVariant } from "../lib/orderUnits";
 import { subscribeToPurchaseOrderChanges } from "../lib/variantStock.js";
 import VariantStockRow from "../components/VariantStockRow.jsx";
@@ -353,17 +354,16 @@ function CityDropdown({ value, onChange, options, placeholder = "City", classNam
 }
 
 const DELIVERY_COMPANIES = [
-  { name: '12livery', bg: 'bg-red-500',     border: 'border-red-600',     text: 'text-white',    hover: 'hover:bg-red-600' },
+  { name: 'casa',     bg: 'bg-red-500',     border: 'border-red-600',     text: 'text-white',    hover: 'hover:bg-red-600' },
+  { name: 'mab',      bg: 'bg-teal-500',    border: 'border-teal-600',    text: 'text-white',    hover: 'hover:bg-teal-600' },
+  { name: 'glog',     bg: 'bg-pink-500',    border: 'border-pink-600',    text: 'text-white',    hover: 'hover:bg-pink-600' },
   { name: 'ibex',     bg: 'bg-blue-600',    border: 'border-blue-700',    text: 'text-white',    hover: 'hover:bg-blue-700' },
   { name: 'l24',      bg: 'bg-emerald-500', border: 'border-emerald-600', text: 'text-white',    hover: 'hover:bg-emerald-600' },
   { name: 'k',        bg: 'bg-amber-400',   border: 'border-amber-500',   text: 'text-gray-900', hover: 'hover:bg-amber-500' },
   { name: 'lx',       bg: 'bg-purple-600',  border: 'border-purple-700',  text: 'text-white',    hover: 'hover:bg-purple-700' },
   { name: 'pal',      bg: 'bg-orange-500',  border: 'border-orange-600',  text: 'text-white',    hover: 'hover:bg-orange-600' },
-  { name: 'meta',     bg: 'bg-pink-500',    border: 'border-pink-600',    text: 'text-white',    hover: 'hover:bg-pink-600' },
-  { name: 'fast',     bg: 'bg-teal-500',    border: 'border-teal-600',    text: 'text-white',    hover: 'hover:bg-teal-600' },
   { name: 'oscario',  bg: 'bg-indigo-600',  border: 'border-indigo-700',  text: 'text-white',    hover: 'hover:bg-indigo-700' },
 ];
-const COMPANY_NAMES_LOWER = DELIVERY_COMPANIES.map(c => c.name.toLowerCase());
 
 function createEmptyFoData() {
   return { orders: [], mapByVariant: {}, selectedLineItemIds: new Set() };
@@ -1156,7 +1156,7 @@ export default function OrderLookup({ showPages = false, active = true }){
 
   const filteredTagSuggestions = useMemo(() => {
     const q = (tagQuery || newTag || "").trim().toLowerCase();
-    const suggestions = asArray(tagSuggestions);
+    const suggestions = asArray(tagSuggestions).filter(t => !isRetiredCompanyTag(t));
     if (!q) return suggestions.slice(0, 20);
     return suggestions.filter(t => String(t).toLowerCase().includes(q)).slice(0, 20);
   }, [newTag, tagQuery, tagSuggestions]);
@@ -1379,7 +1379,8 @@ export default function OrderLookup({ showPages = false, active = true }){
   /* ── Delivery company logic ──────────────────────────── */
 
   function getActiveCompanyTag() {
-    return (order?.tags || []).find(t => COMPANY_NAMES_LOWER.includes(t.toLowerCase()));
+    // A replaced company's tag counts too, so picking a new one swaps it out.
+    return (order?.tags || []).find(isCompanyTag);
   }
 
   function handleDeliveryClick(companyName) {

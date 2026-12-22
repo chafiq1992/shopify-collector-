@@ -7,6 +7,7 @@ import {
   envoyNeedsNoPartnerSend,
   noPartnerApiSendState,
 } from "../lib/directEnvoyPrint";
+import { selectableEnvoyCompanies } from "../lib/deliveryCompanies";
 import { parseExplicitDeliveryOrderId } from "../lib/deliveryOrderReference";
 import {
   findCreatedDeliveryOrderId,
@@ -475,7 +476,7 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
     for (const rawTag of tags) {
       const wanted = normalizeTagValue(rawTag);
       if (!wanted) continue;
-      const match = companies.find((company) => {
+      const match = selectableEnvoyCompanies(companies).find((company) => {
         const mappedTags = Array.isArray(company?.tags) ? company.tags : [];
         return (
           normalizeCompanyName(company?.name) === wanted ||
@@ -498,7 +499,7 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
   const applyCompanyByCity = useCallback((city) => {
     const wanted = normalizeCityName(city);
     if (!wanted) return false;
-    const match = companies.find(c =>
+    const match = selectableEnvoyCompanies(companies).find(c =>
       getCompanyCities(c).some(name => normalizeCityName(name) === wanted)
     );
     if (!match?.id) return false;
@@ -2062,7 +2063,7 @@ export default function DeliveryLabelPopup({ order, store, open = false, autoRun
                 <select value={companyId} onChange={e => setCompanyId(e.target.value)} translate="no" className="notranslate w-full text-sm border border-gray-300 rounded-lg px-2 py-1.5">
                   <option value="">Select company...</option>
                   <option value="unassigned">Unassigned</option>
-                  {companies.map(c => <option key={c.id} value={c.id} translate="no" className="notranslate">{c.name} ({c.short})</option>)}
+                  {selectableEnvoyCompanies(companies, companyId).map(c => <option key={c.id} value={c.id} translate="no" className="notranslate">{c.name} ({c.short})</option>)}
                 </select>
                 {selectedCompany && (
                   <div className="text-[11px] text-gray-600">

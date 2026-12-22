@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { authFetch, authHeaders, loadAuth, clearAuth } from "../lib/auth";
+import { companiesForFilter } from "../lib/deliveryCompanies";
 
 /**
  * ReturnScanner page — barcode-based return order scanner.
@@ -35,9 +36,6 @@ function isIOS() {
 function todayISO() {
   return new Date().toISOString().slice(0, 10);
 }
-
-// Delivery company tags (kept in sync with App.jsx DELIVERY_COMPANIES).
-const DELIVERY_COMPANIES = ["ibex", "l24", "oscario", "meta", "pal", "12livery", "lx", "k", "fast"];
 
 // True if an order's tags string contains `company` as a whole tag.
 function tagsHaveCompany(tags, company) {
@@ -1142,7 +1140,7 @@ export default function ReturnScanner() {
                   title="Filter by delivery company"
                 >
                   <option value="">All companies</option>
-                  {DELIVERY_COMPANIES.map((c) => (
+                  {companiesForFilter(sessionScans.map((o) => o.tags), sessionCompany).map((c) => (
                     <option key={c} value={c}>
                       {c.toUpperCase()}
                     </option>
@@ -1246,7 +1244,7 @@ export default function ReturnScanner() {
               title="Filter by delivery company"
             >
               <option value="">All companies</option>
-              {DELIVERY_COMPANIES.map((c) => (
+              {companiesForFilter(historyRows.map((o) => o.tags), historyCompany).map((c) => (
                 <option key={c} value={c}>
                   {c.toUpperCase()}
                 </option>

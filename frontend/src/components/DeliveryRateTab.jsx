@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { authFetch, authHeaders } from "../lib/auth";
-import { DELIVERY_COMPANIES } from "../lib/deliveryCompanies";
+import { DELIVERY_COMPANIES, RETIRED_DELIVERY_COMPANIES, isRetiredCompanyTag } from "../lib/deliveryCompanies";
 
 function todayISO(offsetDays = 0) {
   const d = new Date();
@@ -19,6 +19,8 @@ const COMPANY_LABELS = {
   k: "K",
   fast: "Fast",
   casa: "Casa",
+  mab: "Maberr",
+  glog: "G-Log",
 };
 
 function rateBadge(rate) {
@@ -35,7 +37,7 @@ async function fetchDeliveryRate({ store, dateFrom, dateTo }) {
     date_from: dateFrom || "",
     date_to: dateTo || "",
     store: store || "",
-    companies: DELIVERY_COMPANIES.join(","),
+    companies: [...DELIVERY_COMPANIES, ...RETIRED_DELIVERY_COMPANIES].join(","),
   });
   const res = await authFetch(`/api/delivery-rate?${params.toString()}`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`Failed to fetch delivery rate (${res.status})`);
@@ -55,7 +57,8 @@ export default function DeliveryRateTab({ store, onDrillDown }) {
     setError(null);
     try {
       const data = await fetchDeliveryRate({ store, dateFrom, dateTo });
-      setRows(data.companies || []);
+      // A replaced company shows only for periods when it still shipped orders.
+      setRows((data.companies || []).filter((r) => r.fulfilled > 0 || !isRetiredCompanyTag(r.company)));
       setOverall(data.overall || null);
     } catch (e) {
       setError(e?.message || "Failed to calculate delivery rate");
