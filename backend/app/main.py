@@ -5361,7 +5361,7 @@ async def get_fulfillment_orders(
 
 # ---------- Invoice file parsing ----------
 from .invoice_parser import extract_pages_text, parse_invoice_from_pages, parse_invoice_spreadsheet, validate_invoice
-from .invoice_routing import choose_shopify_candidate, merchant_code_prefix, resolve_row_store, sanitize_rules
+from .invoice_routing import choose_driver_order, choose_shopify_candidate, merchant_code_prefix, resolve_row_store, sanitize_rules
 
 @app.post("/api/invoices/parse-pdf", response_model=Dict[str, Any])
 async def invoice_parse_pdf(
@@ -5407,6 +5407,7 @@ async def invoice_parse_pdf(
                 "fileName": f.filename,
                 "company": parsed.get("company", "Unknown"),
                 "merchant": parsed.get("merchant"),
+                "driver": parsed.get("driver"),
                 "invoiceNumber": parsed.get("invoiceNumber"),
                 "invoiceDate": parsed.get("invoiceDate"),
                 "invoiceTotalBrut": parsed.get("totalBrut"),
@@ -5471,6 +5472,8 @@ async def invoice_parse_pdf(
                             all_store_keys=all_store_keys,
                             store_ready=store_ready,
                             sem=sem,
+                            customer_name=row.get("customerName"),
+                            delivery_date=row.get("pickupDate") or doc.get("invoiceDate"),
                         )
                     )
 
@@ -5507,6 +5510,8 @@ async def _lookup_invoice_row(
     all_store_keys: List[str],
     store_ready: Dict[str, bool],
     sem: asyncio.Semaphore,
+    customer_name: Optional[str] = None,
+    delivery_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     base = {"lookup_key": lookup_key, "order_number": order_number}
     if routing_source == "unmapped_prefix":
@@ -5533,6 +5538,9 @@ async def _lookup_invoice_row(
                             "order_gid": found.get("id"),
                             "total_price": float(found.get("total_price") or 0),
                             "financial_status": found.get("financial_status"),
+                            "created_at": found.get("created_at"),
+                            "cancelled_at": found.get("cancelled_at"),
+                            "customer_name": found.get("customer_name"),
                         }
                     }
             except Exception as exc:
@@ -5551,11 +5559,19 @@ async def _lookup_invoice_row(
             return {**base, "store": preferred, "found": False, "routing_source": routing_source, "error": error}
         return {**base, **matches[0], "found": True, "routing_source": routing_source or "merchant_rule"}
 
-    selected = choose_shopify_candidate(
-        matches,
-        invoice_crbt=invoice_crbt,
-        is_refused=is_refused,
-    )
+    if routing_source == "driver_invoice":
+        selected = choose_driver_order(matches, invoice_crbt=invoice_crbt,
+                                       customer_name=customer_name, delivery_date=delivery_date)
+        # The right customer on a recent order settles it. A match on amount
+        # alone does not while another store has yet to answer.
+        if "customer name" in (selected.get("identity_evidence") or []):
+            errors = []
+    else:
+        selected = choose_shopify_candidate(
+            matches,
+            invoice_crbt=invoice_crbt,
+            is_refused=is_refused,
+        )
     if errors:
         return {**base, "found": False, "error": "Shopify lookup incomplete; retry. " + "; ".join(errors)}
     return {**base, **selected}
@@ -5570,6 +5586,8 @@ class InvoiceLookupItem(BaseModel):
     routing_error: Optional[str] = None
     send_code: Optional[str] = None
     company: Optional[str] = None
+    customer_name: Optional[str] = None
+    delivery_date: Optional[str] = None
 
 
 async def _invoice_prefix_rules() -> List[Dict[str, str]]:
@@ -5653,6 +5671,9 @@ async def _shopify_find_order_by_number(order_number: str, *, store: str) -> Opt
           node {
             id
             name
+            createdAt
+            cancelledAt
+            shippingAddress { name }
             currentTotalPriceSet { shopMoney { amount currencyCode } }
             totalPriceSet { shopMoney { amount currencyCode } }
             displayFinancialStatus
@@ -5688,6 +5709,9 @@ async def _shopify_find_order_by_number(order_number: str, *, store: str) -> Opt
         "name": node.get("name"),
         "total_price": price,
         "financial_status": node.get("displayFinancialStatus"),
+        "created_at": node.get("createdAt"),
+        "cancelled_at": node.get("cancelledAt"),
+        "customer_name": (node.get("shippingAddress") or {}).get("name"),
     }
 
 
@@ -5726,6 +5750,8 @@ async def invoice_lookup_orders(body: InvoiceLookupRequest, admin: User = Depend
                 all_store_keys=all_store_keys,
                 store_ready=store_ready,
                 sem=sem,
+                customer_name=item.customer_name,
+                delivery_date=item.delivery_date,
             )
         )
     return {"ok": True, "rows": await asyncio.gather(*tasks)}
@@ -5736,10 +5762,45 @@ class InvoiceMarkPaidOrder(BaseModel):
     store: str
     send_code: Optional[str] = None
     company: Optional[str] = None
+    crbt: Optional[float] = None
+    customer_name: Optional[str] = None
+    delivery_date: Optional[str] = None
 
 
 class InvoiceMarkPaidRequest(BaseModel):
     orders: List[InvoiceMarkPaidOrder]
+
+
+async def _confirm_driver_orders(items: List[InvoiceMarkPaidOrder], *, known_stores: List[str], ready_stores: set) -> None:
+    """Match driver-invoice rows to Shopify again, right before paying them.
+
+    Their references carry no store prefix to check the browser's choice of
+    order against, so that choice has to be reproduced here from the row itself.
+    """
+    sem = asyncio.Semaphore(8)
+    found = await asyncio.gather(*[
+        _lookup_invoice_row(
+            lookup_key=str(index),
+            order_number=str(item.send_code or "").strip().lstrip("#"),
+            invoice_crbt=item.crbt,
+            is_refused=False,
+            preferred_store=None,
+            routing_source="driver_invoice",
+            route_error=None,
+            all_store_keys=known_stores,
+            store_ready={store: store in ready_stores for store in known_stores},
+            sem=sem,
+            customer_name=item.customer_name,
+            delivery_date=item.delivery_date,
+        )
+        for index, item in enumerate(items)
+    ])
+    for item, match in zip(items, found):
+        if not match.get("found"):
+            raise HTTPException(status_code=400, detail=f"{item.send_code}: {match.get('error')}. Nothing was marked as paid.")
+        if match.get("store") != item.store.strip().lower() or match.get("order_gid") != item.order_gid.strip():
+            raise HTTPException(status_code=400, detail=f"{item.send_code} now matches a different Shopify order. "
+                                "Nothing was marked as paid; reparse the invoice.")
 
 
 @app.post("/api/invoices/mark-paid", response_model=Dict[str, Any])
@@ -5749,13 +5810,19 @@ async def invoice_mark_paid(body: InvoiceMarkPaidRequest, admin: User = Depends(
     rules = await _invoice_prefix_rules()
     # Validate the entire batch before any Shopify payment mutation. Older tabs
     # without merchant identity must reload rather than reuse a stale store.
+    driver_items: List[InvoiceMarkPaidOrder] = []
     for item in items:
         route = resolve_row_store(company=item.company, invoice_client=None, send_code=item.send_code,
                                   rules=rules, known_stores=known_stores)
+        if route.get("source") == "driver_invoice":
+            driver_items.append(item)
+            continue
         if route.get("error") or route.get("store") != item.store.strip().lower():
             raise HTTPException(status_code=400, detail=route.get("error") or
                                 "Invoice merchant and Shopify store disagree. Reload and reparse the invoice.")
     ready_stores = {store for store in known_stores if await _invoice_store_ready(store)}
+    if driver_items:
+        await _confirm_driver_orders(driver_items, known_stores=sorted(known_stores), ready_stores=ready_stores)
     # Defensive dedupe
     dedup: List[InvoiceMarkPaidOrder] = []
     seen = set()

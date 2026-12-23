@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { authFetch, authHeaders } from "../lib/auth";
-import { isFinancialStatusPaid, canMarkInvoiceRowPaid, invoiceRowPaymentBlocker, invoiceLookupItems } from "../lib/invoiceVerification";
+import { isFinancialStatusPaid, canMarkInvoiceRowPaid, invoiceRowPaymentBlocker, invoiceLookupItems, invoiceRowIdentity } from "../lib/invoiceVerification";
 
 function getRowKey(row, fallbackIndex = 0) {
   return [
@@ -300,7 +300,7 @@ export default function InvoicesVerifier() {
       for (const r of rowsWithShopify) {
         if (selectedRows[r._rowKey] === false) continue;
         if (!r.canMarkPaid) continue;
-        toPay.push({ order_gid: r.shopify.order_gid, store: r.shopify.store, send_code: r.sendCode, company: r._doc?.company });
+        toPay.push({ order_gid: r.shopify.order_gid, store: r.shopify.store, ...invoiceRowIdentity(r, r._doc) });
       }
       if (!toPay.length) {
         setPaidMsg("No selected unpaid matched orders to mark as paid.");
@@ -323,10 +323,8 @@ export default function InvoicesVerifier() {
             lookup_key: row.lookupKey,
             order_number: String(row.orderNumber).trim(),
             store: row.shopify?.store || row.routingStore || null,
-            crbt: row.crbt,
             is_refused: row.isRefused,
-            send_code: row.sendCode,
-            company: row._doc?.company,
+            ...invoiceRowIdentity(row, row._doc),
           }));
         const r2 = await authFetch("/api/invoices/lookup-orders", {
           method: "POST",
@@ -357,7 +355,7 @@ export default function InvoicesVerifier() {
           >Back</button>
           <div className="ml-2">
             <div className="text-sm font-semibold">Invoices Verifier</div>
-            <div className="text-[11px] text-gray-500">Upload delivery invoices — PDF and Livre24 XLS/CSV are supported</div>
+            <div className="text-[11px] text-gray-500">Upload delivery company or driver invoices — PDF and Livre24 XLS/CSV are supported</div>
           </div>
           <div className="ml-auto flex items-center gap-2">
             <button
@@ -504,6 +502,7 @@ export default function InvoicesVerifier() {
                       <span className="font-medium">{d.fileName}</span>
                       {d.company ? <span> • <span className="text-indigo-600 font-medium">{d.company}</span> (auto-detected)</span> : null}
                       {d.merchant ? <span> • Client: <span className="font-medium">{d.merchant}</span></span> : null}
+                      {d.driver ? <span> • Driver: <span className="font-medium">{d.driver}</span></span> : null}
                       {d.invoiceNumber ? <span> • {d.invoiceNumber}</span> : null}
                       {d.invoiceDate ? <span> • {d.invoiceDate}</span> : null}
                       <span> • rows: {(d.rows || []).length}</span>
@@ -723,13 +722,16 @@ export default function InvoicesVerifier() {
                           {r.extractionIssues?.map((issue, i) => <div key={i} className="text-amber-800 font-sans">{issue}</div>)}
                         </td>
                         <td className="px-3 py-2 font-mono">{r.carrierCode || r.yfdCode || "—"}</td>
-                        <td className="px-3 py-2 font-mono">{r.orderNumber || "—"}</td>
+                        <td className="px-3 py-2 font-mono">{r.orderNumber || "—"}
+                          {r.customerName ? <div className="text-[10px] font-sans text-gray-500">{r.customerName}</div> : null}
+                        </td>
                         <td className="px-3 py-2">
                           <div>{r.invoiceOnly ? "Invoice only" : (r.shopify?.store || r.routingStore || "—")}</div>
                           {r.invoiceOnly && <div className="text-[10px] text-gray-500">No Shopify store mapped. Included in invoice totals; skipped for payment.</div>}
                           {r.merchantCode ? <div className="text-[10px] text-gray-500">merchant {r.merchantCode}</div> : null}
+                          {r.shopify?.identity_evidence ? <div className="text-[10px] text-emerald-700">Verified by {r.shopify.identity_evidence.join(", ")}</div> : null}
                           {r.shopify?.ambiguous ? <div className="text-[10px] font-semibold text-amber-700">Ambiguous: {(r.shopify.candidate_stores || []).join(", ")}</div> : null}
-                          {!r.shopify?.found && r.shopify?.error ? <div className="max-w-[220px] text-[10px] text-red-600">{r.shopify.error}</div> : null}
+                          {!r.shopify?.found && r.shopify?.error ? <div className="max-w-[220px] whitespace-normal text-[10px] text-red-600">{r.shopify.error}</div> : null}
                         </td>
                         <td className="px-3 py-2">{r.status || "—"}</td>
                         <td className="px-3 py-2">{r.city || "—"}</td>

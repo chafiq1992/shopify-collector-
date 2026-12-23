@@ -17,6 +17,8 @@ import unicodedata
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
+from .invoice_routing import DRIVER_INVOICE_COMPANY
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -34,13 +36,18 @@ def extract_pages_text(file_bytes: bytes) -> List[Tuple[int, str]]:
         raise RuntimeError("PyMuPDF is not installed. Add 'PyMuPDF' to requirements.txt.")
 
     doc = fitz.open(stream=file_bytes, filetype="pdf")
+    first_page = doc[0].get_text() if doc.page_count > 0 else ""
+    driver_cells = _is_driver_invoice(first_page)
     # Lionex's TCPDF content stream writes cells in table order. Visual sorting
     # interleaves wrapped COD digits/cities with adjacent columns and ordinals.
-    lionex_cells = doc.page_count > 0 and "lionex" in doc[0].get_text().lower()
+    lionex_cells = "lionex" in first_page.lower()
     pages: List[Tuple[int, str]] = []
     for page_num in range(doc.page_count):
         page = doc.load_page(page_num)
-        text = page.get_text("text", sort=not lionex_cells)
+        if driver_cells:
+            text = _driver_invoice_cells(page)
+        else:
+            text = page.get_text("text", sort=not lionex_cells)
         if text and text.strip():
             # Compress whitespace to reduce token count
             lines = [l.strip() for l in text.strip().splitlines()]
@@ -51,6 +58,52 @@ def extract_pages_text(file_bytes: bytes) -> List[Tuple[int, str]]:
             pages.append((page_num + 1, ""))
     doc.close()
     return pages
+
+
+def _driver_invoice_cells(page: Any) -> str:
+    """One line per printed cell of a Sendo driver invoice.
+
+    The library's own lines are not cells: it glues neighbours together when a
+    cell is full or holds Arabic, and splits a cell that wraps ("Marrake" /
+    "ch"). Cells are therefore cut at column-sized gaps between characters, and
+    rejoined when one sits directly under the other on the same left edge.
+    """
+    cells: List[str] = []
+    previous: Optional[Tuple[float, float, float]] = None  # left, top, height
+
+    def add(text: str, left: float, top: float, height: float) -> None:
+        nonlocal previous
+        wrapped = (previous is not None and abs(left - previous[0]) < 1
+                   and 0 < top - previous[1] < 1.7 * previous[2])
+        if wrapped:
+            # A lone word is only ever split mid-word; anything else broke at a space.
+            split_word = " " not in cells[-1] and cells[-1][-1:].isalpha() and text[:1].islower()
+            cells[-1] += text if split_word else f" {text}"
+        else:
+            cells.append(text)
+        previous = (left, top, height)
+
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines") or []:
+            top, height = line["bbox"][1], line["bbox"][3] - line["bbox"][1]
+            text, left, last, spaced = "", 0.0, None, False
+            for span in line["spans"]:
+                for char in span["chars"]:
+                    if char["c"].isspace():
+                        spaced = True
+                        continue
+                    x0, _, x1, _ = char["bbox"]
+                    # Measured both ways, since Arabic runs right to left. A word
+                    # space is about 0.3 em; the narrowest column gap is 0.5 em.
+                    if last and max(x0 - last[1], last[0] - x1) > 0.4 * span["size"]:
+                        add(text, left, top, height)
+                        text, last = "", None
+                    text += f" {char['c']}" if spaced and text else char["c"]
+                    left = x0 if last is None else min(left, x0)
+                    last, spaced = (x0, x1), False
+            if text:
+                add(text, left, top, height)
+    return "\n".join(cells)
 
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
@@ -442,9 +495,19 @@ def _fill_column_cities(parsed: Dict[str, Any], pages: Optional[List[Tuple[int, 
 
 
 def _parse_invoice_deterministically(pages: List[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
-    text = _normalize_invoice_text("\n".join(page_text for _, page_text in (pages or [])))
+    source = "\n".join(page_text for _, page_text in (pages or []))
+    text = _normalize_invoice_text(source)
     if not text:
         return None
+
+    # Decided by the document's own title, before any carrier name is searched
+    # for: a customer or city on the invoice could contain one.
+    if _is_driver_invoice(text):
+        driver_invoice = _parse_driver_invoice(source)
+        normalized = _normalize_llm_response(driver_invoice)
+        normalized["driver"] = driver_invoice["driver"]
+        normalized["_expectedRowCount"] = driver_invoice["_expectedRowCount"]
+        return normalized
 
     for parser in (_parse_lionex_invoice, _parse_numbered_tcpdf_invoice, _parse_livre24_pdf, _parse_glog, _parse_yfd_invoice, _parse_oscario_invoice, _parse_tcpdf_invoice):
         parsed = parser(text)
@@ -455,6 +518,62 @@ def _parse_invoice_deterministically(pages: List[Tuple[int, str]]) -> Optional[D
             normalized["_consumedCodes"] = parsed.get("_consumedCodes") or []
             return normalized
     return None
+
+
+def _is_driver_invoice(text: str) -> bool:
+    return "facture livreur" in re.sub(r"\s+", " ", _normalize_company_key(text))
+
+
+def _parse_driver_invoice(source: str) -> Dict[str, Any]:
+    """Read the payout invoice our own delivery app (Sendo) issues per driver.
+
+    ``source`` holds one printed cell per line. A row is its ordinal and order
+    name, then the pickup date, customer, city, status and three amounts. Empty
+    cells are not printed at all, and the app's fallback layout has no date or
+    customer column, so cells are identified by shape and not by position.
+    """
+    text = _normalize_invoice_text(source)
+    parsed = _extract_invoice_metadata(text, DRIVER_INVOICE_COMPANY)
+    # The number wraps after its last hyphen: "PO-20261223-1318-" / "abderr".
+    number = re.search(r"\bPO-\d{8}-\d{4}-\s?\S+", text)
+    parsed["invoiceNumber"] = re.sub(r"\s", "", number[0]) if number else None
+    parsed["merchant"] = None
+    driver = re.search(r"(?m)^(?:ID|Livreur)\s*:\s*(\S.*)$", source)
+    parsed["driver"] = driver[1].strip() if driver else None
+
+    # The digit required in the order name keeps "9" / "Devise" from being a row.
+    starts = list(re.finditer(r"(?m)^(\d{1,4})\s+(#?(?=\S*\d)[A-Za-z0-9][\w-]*)$", source))
+    money = re.compile(r"-?\d+\.\d{2}")
+    for index, start in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(source)
+        cells = [cell.strip() for cell in source[start.end():end].splitlines() if cell.strip()]
+        amounts_at = next((i for i in range(len(cells) - 2)
+                           if all(money.fullmatch(cell) for cell in cells[i:i + 3])), None)
+        code = start[2]
+        row: Dict[str, Any] = {
+            "sourceRow": int(start[1]), "sendCode": code,
+            "orderNumber": code.lstrip("#") if code.lstrip("#").isdigit() else "",
+        }
+        parsed["rows"].append(row)
+        if amounts_at is None:
+            continue  # Kept without amounts, so validation flags it for review.
+        crbt, fees, total = (_safe_float(cell) for cell in cells[amounts_at:amounts_at + 3])
+        details = cells[:amounts_at]
+        dates: List[str] = []
+        while details and re.fullmatch(_DATE_PATTERN, details[0]):
+            dates.append(details.pop(0))
+        status = details.pop() if details else ""
+        # Sendo turns "Livré" into "Paid" once the driver has handed the cash
+        # over; an invoice downloaded again after that still lists deliveries.
+        if _normalize_company_key(status) == "paid":
+            status = "Livré"
+        if len(details) >= 2 or dates:
+            row["customerName"] = details.pop(0) if details else None
+        row.update(status=_normalize_status(status), city=" ".join(details) or None,
+                   pickupDate=dates[0] if dates else None,
+                   deliveryDate=dates[1] if len(dates) > 1 else None,
+                   grossAmount=crbt, crbt=crbt, fees=fees, total=total)
+    return parsed
 
 
 def _parse_lionex_invoice(text: str) -> Optional[Dict[str, Any]]:
@@ -1257,7 +1376,7 @@ def _normalize_llm_response(data: Dict[str, Any]) -> Dict[str, Any]:
             "total": _safe_float(row.get("total")),
             "pickupDate": str(row.get("pickupDate") or "").strip() or None,
             "deliveryDate": str(row.get("deliveryDate") or "").strip() or None,
-            **{key: row[key] for key in ("carrierCode", "sourceRow", "grossAmount", "tariff", "refusalFees", "returnFees", "expenses", "_backfilled") if key in row},
+            **{key: row[key] for key in ("carrierCode", "customerName", "sourceRow", "grossAmount", "tariff", "refusalFees", "returnFees", "expenses", "_backfilled") if key in row},
         })
 
     return result

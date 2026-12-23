@@ -64,3 +64,23 @@ test("invoice-only merchants remain in invoice totals without disabling other pa
   assert.equal(canMarkInvoiceRowPaid({ ...doc.rows[2], _doc: doc }, match), false);
   assert.equal(canMarkInvoiceRowPaid({ ...doc.rows[0], _doc: { validation: { complete: false } } }, match), true);
 });
+
+test("a driver row is payable only on an order the server verified by identity", () => {
+  const row = { sendCode: "#113510", orderNumber: "113510", routingSource: "driver_invoice", status: "Livré", extractionComplete: true };
+  const match = { found: true, order_gid: "1", store: "irranova", financial_status: "PENDING", routing_source: "driver_order_identity" };
+  assert.equal(invoiceRowPaymentBlocker(row, match), null);
+  assert.equal(invoiceRowPaymentBlocker(row, { ...match, routing_source: "unique_amount_match" }), "No store mapped for this reference");
+  assert.equal(invoiceRowPaymentBlocker({ ...row, routingSource: "missing_prefix" }, match), "No store mapped for this reference");
+  assert.equal(invoiceRowPaymentBlocker(row, { found: false, error: "Only an unrelated older order has this number" }), "Order could not be verified in Shopify");
+  assert.equal(invoiceRowPaymentBlocker(row, { ...match, financial_status: "PAID" }), "Already paid");
+});
+
+test("driver rows send what identifies their order, falling back to the invoice date", () => {
+  const rows = [
+    { lookupKey: "a", orderNumber: "113510", sendCode: "#113510", crbt: 240, customerName: "Amina Test", pickupDate: "2026-12-22" },
+    { lookupKey: "b", orderNumber: "185314", sendCode: "#185314", crbt: 570 },
+  ];
+  const items = invoiceLookupItems([{ company: "Sendo Driver", invoiceDate: "2026-12-23", rows }]);
+  assert.deepEqual([items[0].company, items[0].customer_name, items[0].delivery_date, items[0].crbt], ["Sendo Driver", "Amina Test", "2026-12-22", 240]);
+  assert.equal(items[1].delivery_date, "2026-12-23");
+});

@@ -18,13 +18,18 @@ const STORE_BY_PREFIX = { "7": "irrakids", "9": "irranova" };
  */
 export function invoiceRowPaymentBlocker(row, match) {
   const prefix = String(row?.sendCode || "").split("-")[0];
-  const expectedStore = STORE_BY_PREFIX[prefix] || row?.routingStore;
+  // Driver invoices print no store, so there is nothing on the row to hold the
+  // match against. The server names the store only after tying the order to the
+  // row by date plus customer or amount, and repeats that check before paying.
+  const isDriverRow = row?.routingSource === "driver_invoice";
+  const expectedStore = STORE_BY_PREFIX[prefix] || row?.routingStore
+    || (isDriverRow && match?.routing_source === "driver_order_identity" ? match.store : null);
   if (row?.extractionComplete !== true) {
     return (row?.extractionIssues || []).join("; ") || "Row fields need review";
   }
   if (row?.invoiceOnly || match?.invoice_only) return "No Shopify store mapped";
   if (row?.status !== "Livré") return row?.status ? `Not delivered (${row.status})` : "Delivery status requires review";
-  if (!match?.found) return "No Shopify order matched";
+  if (!match?.found) return isDriverRow && match?.error ? "Order could not be verified in Shopify" : "No Shopify order matched";
   if (match?.ambiguous) return "Order number exists in more than one store";
   if (row?.routingError) return row.routingError;
   if (!expectedStore) return "No store mapped for this reference";
@@ -40,11 +45,19 @@ export function canMarkInvoiceRowPaid(row, match) {
   return invoiceRowPaymentBlocker(row, match) === null;
 }
 
+/** What a row says about its order beyond the number, for matching it by identity. */
+export function invoiceRowIdentity(row, doc) {
+  return {
+    send_code: row.sendCode, company: doc?.company, crbt: row.crbt,
+    customer_name: row.customerName || null, delivery_date: row.pickupDate || doc?.invoiceDate || null,
+  };
+}
+
 export function invoiceLookupItems(docs) {
   return docs.flatMap(doc => (doc.rows || []).filter(row => row.orderNumber).map(row => ({
     lookup_key: row.lookupKey, order_number: String(row.orderNumber),
-    store: row.routingStore || null, crbt: row.crbt, is_refused: row.status === "Refusé",
+    store: row.routingStore || null, is_refused: row.status === "Refusé",
     routing_error: row.routingError || null,
-    send_code: row.sendCode, company: doc.company,
+    ...invoiceRowIdentity(row, doc),
   })));
 }
