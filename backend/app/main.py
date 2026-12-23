@@ -1580,6 +1580,10 @@ async def shopify_graphql(
                 break
             except Exception as e:
                 last_exc = e
+                # 402 means Shopify froze the store. Waiting cannot fix that, and the
+                # backoff would stall every search that spans all connected stores.
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 402:
+                    break
                 # Retry transient network failures with backoff
                 if retry_transient and attempt < max_retries - 1:
                     wait = base_delay * (2 ** attempt) + random.uniform(0, 0.15)
